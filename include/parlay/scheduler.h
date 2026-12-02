@@ -62,6 +62,16 @@
 #define PARLAY_TRACE_SAMPLE_PERIOD_NS 400
 #endif
 
+// True if every fork (par_do, parallel_for and every primitive built on them)
+// should record ready-task events, not only explicit par_do_jc calls. Needed to
+// measure non-greediness of unmodified programs such as the PBBS benchmarks.
+// Only has an effect when PARLAY_TRACE_STATES is true.
+//
+// Default: true
+#ifndef PARLAY_TRACE_ALL_FORKS
+#define PARLAY_TRACE_ALL_FORKS true
+#endif
+
 #if PARLAY_TRACE_STATES
 #include <cstdio>
 #include <string>
@@ -171,6 +181,7 @@ struct scheduler {
 #if PARLAY_TRACE_STATES
     trace_epoch = std::chrono::steady_clock::now();
     for (auto& tr : traces) tr.events.reserve(1 << 20);
+    for (auto& rt : ready_tasks) rt.ready_vec.reserve(1 << 20);
     PARLAY_TRACE_STATE(state::work);  // worker 0 is the calling thread, running user code
 #endif
 
@@ -289,24 +300,26 @@ struct scheduler {
   static std::vector<int> merge_and_sample_ready_tasks(const std::vector<ready_task_trace>& ready_tasks,
                                                         std::int64_t end_ns,
                                                         std::int64_t period_ns = PARLAY_TRACE_SAMPLE_PERIOD_NS) {
-    int merge_array_size = 0; 
-    std::vector<std::pair<int64_t, char> > merged_array;
-    for(int i = 0; i < ready_tasks.size(); i++) {
-      const std::vector<std::pair<int64_t,char> >& ready_vec = ready_tasks[i].ready_vec;
-      for(int j = 0; j < ready_vec.size(); j++) {
-        merged_array.push_back(ready_vec[j]);
-      }
-    }
+    // Merge every worker's events into one time-ordered array. On equal
+    // timestamps '+' sorts before '-', so ties never dip below zero.
+    size_t total_events = 0;
+    for (const auto& rt : ready_tasks) total_events += rt.ready_vec.size();
+    std::vector<std::pair<std::int64_t, char>> merged_array;
+    merged_array.reserve(total_events);
+    for (const auto& rt : ready_tasks)
+      merged_array.insert(merged_array.end(), rt.ready_vec.begin(), rt.ready_vec.end());
     std::sort(merged_array.begin(), merged_array.end());
-    const size_t slots = static_cast<size_t>(end_ns/period_ns)  + 1;
-    int curr = 0;
-    std::vector<int> out;
-    for(int k = 0; k * period_ns <= end_ns; k++) {
-      int num_ready_tasks = out.size() == 0 ? 0 : out.back();
-      while(curr < merged_array.size() && merged_array[curr].first <= k*period_ns) {
+
+    // Running count of ready tasks, sampled every period_ns
+    const size_t slots = static_cast<size_t>(end_ns / period_ns) + 1;
+    std::vector<int> out(slots);
+    size_t curr = 0;
+    long long num_ready_tasks = 0;
+    for (size_t k = 0; k < slots; k++) {
+      const std::int64_t t = static_cast<std::int64_t>(k) * period_ns;
+      while (curr < merged_array.size() && merged_array[curr].first <= t)
         num_ready_tasks += merged_array[curr++].second == '+' ? 1 : -1;
-      } 
-      out.push_back(num_ready_tasks);
+      out[k] = static_cast<int>(num_ready_tasks);
     }
     return out;
   }
@@ -585,6 +598,10 @@ class fork_join_scheduler {
   // Fork two thunks and wait until they both finish.
   template <typename L, typename R>
   static void pardo(scheduler_t& scheduler, L&& left, R&& right, bool conservative = false) {
+#if PARLAY_TRACE_STATES && PARLAY_TRACE_ALL_FORKS
+    std::atomic<short> join_counter{2};
+    pardo_jc(scheduler, std::forward<L>(left), std::forward<R>(right), join_counter, conservative);
+#else
     auto execute_right = [&]() { std::forward<R>(right)(); };
     auto right_job = make_job(right);  
     scheduler.spawn(&right_job); 
@@ -598,6 +615,7 @@ class fork_join_scheduler {
       scheduler.wait_until(done, conservative);
       assert(right_job.finished());
     }
+#endif
   }
 
   template <typename F>
@@ -619,11 +637,13 @@ class fork_join_scheduler {
       std::forward<R>(right)();
       if(join_counter.fetch_sub(1) == 1) scheduler.modify_ready_tasks('+');}; // thread doing right work makes join available
 
-    auto right_job = make_job(execute_right);  
+    auto right_job = make_job(execute_right);
 
-    scheduler.spawn(&right_job); 
+    // Log '+' before spawning: once spawned, a thief may start the right job
+    // and log its '-' immediately, which would make the ready count negative.
     scheduler.modify_ready_tasks('+'); // Right job ready
-    std::forward<L>(left)(); 
+    scheduler.spawn(&right_job);
+    std::forward<L>(left)();
     if(join_counter.fetch_sub(1) == 1) {
       scheduler.modify_ready_tasks('+'); // Left job makes join available 
     }

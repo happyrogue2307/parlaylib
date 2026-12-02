@@ -1,0 +1,217 @@
+diff --git a/benchmarks/comparisonSort/sampleSort/sample_sort.h b/benchmarks/comparisonSort/sampleSort/sample_sort.h
+index 0f2e39c..3a0b21e 100644
+--- a/benchmarks/comparisonSort/sampleSort/sample_sort.h
++++ b/benchmarks/comparisonSort/sampleSort/sample_sort.h
+@@ -39,7 +39,7 @@ void sample_sort_(Range in, Range out, Less less, bool stable=false, int level=1
+   if (n <= cutoff || (level > 2)) { // && n <= 1 << 17)) {
+     //return;
+     if (in.begin() != out.begin())
+-      parlay::uninitialized_relocate_n(out.begin(), in.begin(), n);
++      parlay::uninitialized_relocate_n(in.begin(), n, out.begin());
+     if (stable)
+       std::stable_sort(out.begin(), out.end(), less);
+     else
+@@ -104,7 +104,7 @@ void sample_sort_(Range in, Range out, Less less, bool stable=false, int level=1
+     if (i == 0 || i == num_buckets - 1 || less(pivots[i-1], pivots[i]))
+       sample_sort_<parlay::uninitialized_relocate_tag>(keys_slice.cut(first,last), out.cut(first,last),
+ 						       less, stable, level+1);
+-    else parlay::uninitialized_relocate_n(out.begin()+first, keys_slice.begin()+first, last-first);
++    else parlay::uninitialized_relocate_n(keys_slice.begin()+first, last-first, out.begin()+first);
+   }, 1);
+ }
+ 
+diff --git a/common/parallelDefs b/common/parallelDefs
+index 231c0e6..76d10e2 100644
+--- a/common/parallelDefs
++++ b/common/parallelDefs
+@@ -5,7 +5,13 @@ JEMALLOCLD = $(shell jemalloc-config --libdir)
+ JEMALLOC = -L$(JEMALLOCLD) -ljemalloc 
+ endif
+ 
++# -mcx16 is x86-only: clang warns about it on arm64 (and runTests aborts on any
++# stderr output), and g++ rejects it on aarch64.
++ifneq (,$(filter x86_64 amd64 i386 i686,$(shell uname -m)))
+ CCFLAGS = -mcx16 -O2 -g -std=c++17 -DNDEBUG -I .
++else
++CCFLAGS = -O2 -g -std=c++17 -DNDEBUG -I .
++endif
+ CLFLAGS = -ldl $(JEMALLOC)
+ 
+ OMPFLAGS = -DPARLAY_OPENMP -fopenmp
+diff --git a/common/runTests.py b/common/runTests.py
+index 293e41b..976084e 100644
+--- a/common/runTests.py
++++ b/common/runTests.py
+@@ -26,10 +26,25 @@ def stripFloat(val) :
+   trunc = float(int(val*1000))/1000
+   return str(trunc).rstrip('0')    
+ 
+-def runSingle(runProgram, options, ifile, procs) :
++# Non-greediness tracing (common/time_loop.h): only the timed run may see
++# PBBS_TRACE_CSV. Data generators and checkers can be PBBS binaries too (the
++# delaunay benchmark generates delaunayRefine's inputs), so it is taken out of
++# the environment everything else inherits and passed to the timed run, along
++# with the input's name, on its command line.
++traceCsv = os.environ.pop("PBBS_TRACE_CSV", "")
++
++def traceEnv(traceInput) :
++  if not traceCsv :
++    return ""
++  import shlex
++  return ("PBBS_TRACE_CSV=" + shlex.quote(traceCsv) +
++          " PBBS_TRACE_INPUT=" + shlex.quote(traceInput) + " ")
++
++def runSingle(runProgram, options, ifile, procs, traceInput="") :
+   comString = "./"+runProgram+" "+options+" "+ifile
+   if (procs > 0) :
+     comString = onPprocessors(comString,procs)
++  comString = traceEnv(traceInput) + comString
+   out = shellGetOutput(comString)
+   #print(out)
+   try:
+@@ -54,10 +69,13 @@ def runTest(runProgram, checkProgram, dataDir, test, rounds, procs, noOutput, ke
+     if len(dataDir)>0:
+       out = shellGetOutput("cd " + dataDir + "; make " + shortInputNames)
+     longInputNames = " ".join(dataDir + "/" + name for name in inputFileNames)
++    # Trace label: input name(s), plus the test's own options when it has any,
++    # since one input can appear twice (nearestNeighbors: -k 1 and -k 10)
++    traceLabel = "+".join(inputFileNames) + (" " + runOptions.strip() if runOptions.strip() else "")
+     runOptions = runOptions + " -r " + repr(rounds)
+     if (noOutput == 0) :
+       runOptions = runOptions + " -o " + outFile
+-    times = runSingle(runProgram, runOptions, longInputNames, procs)
++    times = runSingle(runProgram, runOptions, longInputNames, procs, traceLabel)
+     if (noOutput == 0) :
+       checkString = ("./" + checkProgram + " " + checkOptions + " "
+                      + longInputNames + " " + outFile)
+@@ -134,8 +152,20 @@ def getArgs() :
+   keep = getOption("-k")
+   return (noOutput, rounds, addToDatabase, processors, keep)
+ 
++def filterTests(tests) :
++  # PBBS_INPUT_FILTER: regex; keep only tests with an input file name matching it
++  pattern = os.environ.get("PBBS_INPUT_FILTER", "")
++  if not pattern :
++    return tests
++  import re
++  rx = re.compile(pattern)
++  def names(test) :
++    return [test[1]] if type(test[1]) is str else test[1]
++  return [test for test in tests if any(rx.search(name) for name in names(test))]
++
+ def timeAllArgs(runProgram, problem, checkProgram, dataDir, tests, keepInputData=False) :
+   keepData = keepInputData
++  tests = filterTests(tests)
+   (noOutput, rounds, addToDatabase, procs, keep) = getArgs()
+   keep = keepInputData or keep
+   name = os.path.basename(os.getcwd())
+diff --git a/common/time_loop.h b/common/time_loop.h
+index 3dff5f2..db33873 100644
+--- a/common/time_loop.h
++++ b/common/time_loop.h
+@@ -1,13 +1,104 @@
+ #include "../parlay/internal/get_time.h"
+ 
++// Non-greediness tracing (parlaylib scheduler-tracing fork).
++//
++// When the program is built against a parlaylib with PARLAY_TRACE_STATES and
++// the environment variable PBBS_TRACE_CSV is set, every timed round runs in
++// its own P-worker scheduler (P = PARLAY_NUM_THREADS), and the non-greediness
++// summary of that scheduler is appended to $PBBS_TRACE_CSV as one row.
++// PBBS_TRACE_BENCH and PBBS_TRACE_INPUT label the row. Without PBBS_TRACE_CSV
++// the loop below is exactly the upstream one.
++#include "../parlay/parallel.h"
++
++#if defined(PARLAY_USING_PARLAY_SCHEDULER) && PARLAY_TRACE_STATES
++#define PBBS_NONGREEDY_TRACING 1
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <string>
++#include <thread>
++
++namespace pbbs_trace {
++
++inline std::string env_or(const char* name, const char* fallback) {
++  const char* v = std::getenv(name);
++  return (v != nullptr && *v != '\0') ? std::string(v) : std::string(fallback);
++}
++
++// Sleep long enough for idle workers of the default scheduler (woken by input
++// parsing or initf) to hit the elastic steal timeout and fall asleep, so they
++// do not compete for cores with the scheduler being traced.
++inline void let_default_scheduler_sleep() {
++  std::this_thread::sleep_for(std::chrono::microseconds(2 * PARLAY_ELASTIC_STEAL_TIMEOUT));
++}
++
++inline void append_row(const std::string& csv_path, const std::string& bench,
++                       const std::string& input, unsigned int p, int round,
++                       const parlay::trace_summary_t& s, double time_s) {
++  FILE* f = std::fopen(csv_path.c_str(), "a");
++  if (f == nullptr) return;  // never write to stderr: runTests aborts on stderr output
++  std::fseek(f, 0, SEEK_END);
++  if (std::ftell(f) == 0)
++    std::fprintf(f, "bench,input,p,round,workers,columns,elapsed_ns,"
++                    "steal_while_ready,min_steal_ready,time_s\n");
++  std::fprintf(f, "%s,%s,%u,%d,%zu,%zu,%lld,%lld,%lld,%.6f\n", bench.c_str(),
++               input.c_str(), p, round, s.workers, s.columns,
++               static_cast<long long>(s.elapsed_ns), s.steal_while_ready,
++               s.min_steal_ready, time_s);
++  std::fclose(f);
++}
++
++template<class F, class G, class H>
++void traced_time_loop(const std::string& csv_path, int rounds,
++                      parlay::internal::timer& t, F& initf, G& runf, H& endf) {
++  const unsigned int p = static_cast<unsigned int>(parlay::num_workers());
++  const std::string bench = env_or("PBBS_TRACE_BENCH", "unknown");
++  const std::string input = env_or("PBBS_TRACE_INPUT", "unknown");
++
++  // One untraced warm-up round (trace_base is empty, so nothing is
++  // summarised) instead of the upstream warm-up loop, which would pile up
++  // trace events in the long-lived default scheduler.
++  initf();
++  let_default_scheduler_sleep();
++  parlay::execute_with_scheduler(p, [&] { runf(); });
++  endf();
++
++  for (int i = 0; i < rounds; i++) {
++    initf();
++    let_default_scheduler_sleep();
++    double time_s = 0.0;
++    parlay::trace_base = "pbbs";  // non-empty: summarise the next scheduler destroyed
++    parlay::execute_with_scheduler(p, [&] {
++      auto start = std::chrono::steady_clock::now();
++      t.start();
++      runf();
++      t.next("");
++      time_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
++    });
++    parlay::trace_base.clear();
++    append_row(csv_path, bench, input, p, i, parlay::last_trace_summary, time_s);
++    endf();
++  }
++}
++
++}  // namespace pbbs_trace
++#endif
++
+ template<class F, class G, class H>
+ void time_loop(int rounds, double delay, F initf, G runf, H endf) {
+   parlay::internal::timer t;
++#ifdef PBBS_NONGREEDY_TRACING
++  const std::string csv_path = pbbs_trace::env_or("PBBS_TRACE_CSV", "");
++  if (!csv_path.empty()) {
++    pbbs_trace::traced_time_loop(csv_path, rounds, t, initf, runf, endf);
++    return;
++  }
++#endif
+   // run for delay seconds to "warm things up"
+   // will skip if delay is zero
+   while (t.total_time() < delay) {
+     initf(); runf(); endf();
+-  } 
++  }
+   for (int i=0; i < rounds; i++) {
+     initf();
+     t.start();

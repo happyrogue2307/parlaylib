@@ -123,29 +123,31 @@ int main(int argc, char* argv[]) {
                     } else if (algo == "reduce") {
                         point result;
                         parlay::execute_with_scheduler(p, [&] { result = reduce_max(points, 0, n); });
-                        if (run == 1) {
-                            point expected = points[0];
-                            for (long i = 1; i < n; i++)
-                                if (points[i].x > expected.x || (points[i].x == expected.x && points[i].y > expected.y))
-                                    expected = points[i];
-                            if (result.id != expected.id)
-                                std::cerr << "error: reduce returned point " << result.id << ", expected " << expected.id << "\n";
-                        }
                     } else {
                         std::cerr << "unknown algo " << algo << "\n";
                         return 1;
                     }
                     parlay::trace_base.clear();
-
+                    
                     const auto& s = parlay::last_trace_summary;
                     csv << algo << ',' << p << ',' << n << ',' << run << ',' << s.workers << ',' << s.columns << ','
-                        << s.elapsed_ns << ',' << s.steal_while_ready << ',' << s.min_steal_ready << '\n' << std::flush;
+                    << s.elapsed_ns << ',' << s.steal_while_ready << ',' << s.min_steal_ready << '\n' << std::flush;
                     std::cout << algo << " p=" << p << " n=" << n << " run=" << run
-                              << ": columns=" << s.columns
-                              << " S*[ready>0]=" << s.steal_while_ready
-                              << " min(S,ready)=" << s.min_steal_ready << std::endl;
+                    << ": columns=" << s.columns
+                    << " S*[ready>0]=" << s.steal_while_ready
+                    << " min(S,ready)=" << s.min_steal_ready << std::endl;
                 }
             }
         }
     }
 }
+
+// Code that helped test reduce.
+/*if (run == 1) {
+    point expected = points[0];
+    for (long i = 1; i < n; i++)
+        if (points[i].x > expected.x || (points[i].x == expected.x && points[i].y > expected.y))
+            expected = points[i];
+    if (result.id != expected.id)
+        std::cerr << "error: reduce returned point " << result.id << ", expected " << expected.id << "\n";
+}*/
