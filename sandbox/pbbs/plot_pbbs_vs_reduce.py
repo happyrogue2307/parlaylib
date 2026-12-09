@@ -230,10 +230,12 @@ def plot_grid(data, procs, metric, label, cpus, path):
     for ax in axes[-1, :]:
         ax.set_xlabel("P (workers)", color=TEXT_SECONDARY, fontsize=8)
 
+    has_reduce = any(not math.isnan(t[3]) for b in benches for t in data[b].values())
     handles = [plt.Line2D([], [], color=PBBS_COLOR, linewidth=2, marker="o", markersize=5,
-                          markeredgecolor=SURFACE, label="PBBS benchmark (mean over inputs; bar = input range)"),
-               plt.Line2D([], [], color=REDUCE_COLOR, linewidth=2, linestyle=(0, (4, 2)), marker="s", markersize=4.5,
-                          markeredgecolor=SURFACE, label="reduce at the same input sizes")]
+                          markeredgecolor=SURFACE, label="PBBS benchmark (mean over inputs; bar = input range)")]
+    if has_reduce:
+        handles.append(plt.Line2D([], [], color=REDUCE_COLOR, linewidth=2, linestyle=(0, (4, 2)), marker="s",
+                                  markersize=4.5, markeredgecolor=SURFACE, label="reduce at the same input sizes"))
     if cpus and procs[-1] > cpus:
         handles.append(plt.Rectangle((0, 0), 1, 1, color=OVERSUB_FILL, label="P > %d hardware threads" % cpus))
     # per-benchmark tuples are (mean, lo, hi, reduce_mean, ratio)
@@ -244,7 +246,7 @@ def plot_grid(data, procs, metric, label, cpus, path):
     # The chart title rides on the legend so the two stack instead of colliding.
     leg = fig.legend(handles=handles, loc="outside upper left", ncol=len(handles) if ncols >= 4 else 1,
                      frameon=False, fontsize=8.5, labelcolor=TEXT_PRIMARY, alignment="left",
-                     title="Non-greediness of PBBS vs reduce: %s per 400 ns sample" % label, title_fontsize=12)
+                     title="Non-greediness of PBBS%s: %s per 400 ns sample" % (" vs reduce" if has_reduce else "", label), title_fontsize=12)
     leg.get_title().set_color(TEXT_PRIMARY)
     save(fig, path)
 
@@ -360,6 +362,15 @@ def main():
         cpus, scale = meta.get("cpus"), meta.get("procs")
 
     summary = aggregate(results_dir, scale)
+    for name in ("inputs.csv", os.path.join("reduce", "runs.csv")):
+        if not os.path.exists(os.path.join(results_dir, name)):
+            print("warning: %s has no %s, so reduce is not plotted (copy the whole results directory, "
+                  "or run run_nongreedy.py -analyze-only -out %s on the machine that ran PBBS)"
+                  % (results_dir, name, results_dir), file=sys.stderr)
+    unmatched = sorted({(r["bench"], r["input"]) for r in summary if math.isnan(r["reduce_mean_" + METRICS[0][0]])})
+    if unmatched and len(unmatched) < len({(r["bench"], r["input"]) for r in summary}):
+        print("warning: no reduce data at the same (n, p) for %d input(s), e.g. %s %s"
+              % (len(unmatched), *unmatched[0]), file=sys.stderr)
     write_summary(summary, os.path.join(results_dir, "summary.csv"))
     procs = sorted({r["p"] for r in summary})
     plots_dir = os.path.join(results_dir, "plots")

@@ -318,6 +318,10 @@ def run_reduce_baseline(sizes, args, logs_dir, failures):
     todo = [(n, procs) for n, procs in todo if procs]
     if not todo:
         return
+    if shutil.which("cmake") is None:
+        failures.append("reduce baseline: cmake not found; install it and re-run with -analyze-only -out %s"
+                        % args.out)
+        return
     driver = ensure_reduce_driver(logs_dir)
     if driver is None:
         failures.append("reduce baseline: build failed, see %s" % os.path.join(logs_dir, "build_reduce.log"))
@@ -510,10 +514,10 @@ def main():
         args.procs, args.rounds, args.small = meta["procs"], meta["rounds"], meta["small"]
         args.allgraphs = meta.get("graph_inputs") == "all"
 
+    os.makedirs(logs_dir, exist_ok=True)
     if args.analyze_only:
         log("re-analysing %s (p = %s, %d rounds)" % (args.out, args.procs, args.rounds))
     else:
-        os.makedirs(logs_dir, exist_ok=True)
         build_and_run(args, pbbs, logs_dir, failures, warnings, resume_meta=meta)
 
     # 3. Input sizes, then the reduce baseline at each distinct n

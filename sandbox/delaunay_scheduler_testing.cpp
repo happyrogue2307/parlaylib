@@ -39,7 +39,7 @@ point reduce_max(const parlay::sequence<point>& points, long l, long r) {
         }
     };
     long len = r - l;
-    long block_size = 10;
+    long block_size = 1 << 14; // Change to be cache size of machine, or some other value to test granularity effects.
     if (len == 0) return point{-1, std::numeric_limits<real>::lowest(), std::numeric_limits<real>::lowest()};
     if (len <= block_size) {
         point v = points[l];

@@ -41,7 +41,7 @@ Useful flags:
 - `-timeout S`: seconds allowed per (benchmark, P); default 3600.
 - `-retries N`: how many times to re-run a (benchmark, P) that crashed or timed out; default 3. Partial rows are dropped first.
 - `-resume -out DIR`: continue an interrupted run, using its `meta.json` settings and benchmark list. A (benchmark, P) pair is skipped if its run log shows runTests finished every input. A pair that was cut short has its partial rows dropped and is run again.
-- `-analyze-only -out DIR`: for an existing results directory, recompute the input sizes, run any missing reduce baselines, and re-plot. PBBS is not re-run.
+- `-analyze-only -out DIR`: for an existing results directory, recompute the input sizes, run any missing reduce baselines, and re-plot. PBBS is not re-run. Add `-noreduce` to plot the PBBS results alone, for example when `cmake` isn't available. The reduce baseline needs `cmake`; if it is missing, the runner records a failure and still plots.
 
 Results go to `sandbox/trace_results/pbbs/<timestamp>/`, which is gitignored:
 
