@@ -30,6 +30,10 @@
 // Max of the points in [l, r) by x, breaking ties by y.
 point reduce_max(const parlay::sequence<point>& points, long l, long r) {
     auto points_max = [] (point p1, point p2) {
+        int delay = 10000;
+        for(int i = 1; i <= delay; i++) {
+            //Do nothing
+        }
         if (p1.x > p2.x) {
             return p1;
         } else if (p1.x < p2.x) {
